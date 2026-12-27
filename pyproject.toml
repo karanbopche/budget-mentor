@@ -1,0 +1,22 @@
+[project]
+name = "budget-mentor"
+version = "0.1.0"
+description = "Local desktop budgeting and bank statement visualization app"
+readme = "README.md"
+authors = [
+    { name = "karanbopche", email = "karanbopche@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "pandas>=3.1.2",
+    "sqlcipher3>=0.7.0",
+    "ttkbootstrap>=2.2.12",
+]
+
+[project.scripts]
+budget-mentor = "budget_mentor:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
