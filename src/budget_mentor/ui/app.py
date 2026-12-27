@@ -13,7 +13,7 @@ import ttkbootstrap as tb
 
 from ..core import BankStatementParser, CategoryMapper, CounterpartyExtractor, EncryptedDatabase, Transaction, TransactionRepository
 from ..core.category_mapper import normalize_narration
-from .widgets import MetricCard, SpendingCharts, TransactionTable
+from .widgets import MetricCard, ScrollableFrame, SpendingCharts, SpendingRhythm, TransactionTable
 
 
 def _app_directory() -> Path:
@@ -27,8 +27,8 @@ class BudgetMentorApp:
     def __init__(self, root: tb.Window, repository: TransactionRepository, legacy_mapper_path: Path) -> None:
         self.root = root
         self.root.title("Budget Mentor")
-        self.root.geometry("1280x700")
-        self.root.minsize(960, 700)
+        self.root.geometry("1280x900")
+        self.root.minsize(960, 680)
         self.root.grid_rowconfigure(0, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
         self.repository = repository
@@ -43,17 +43,28 @@ class BudgetMentorApp:
         self.search_text = ""
         self.category_filter = "All categories"
         self._build_ui()
+        self._mousewheel_bindings = (
+            self.root.bind("<MouseWheel>", self._scroll_with_mousewheel, add="+"),
+            self.root.bind("<Button-4>", self._scroll_with_mousewheel, add="+"),
+            self.root.bind("<Button-5>", self._scroll_with_mousewheel, add="+"),
+        )
         self.refresh()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_ui(self) -> None:
-        self.page = tb.Frame(self.root, padding=(16, 8))
-        self.page.grid(row=0, column=0, sticky="nsew")
+        self.scrollable_page = ScrollableFrame(self.root)
+        self.scrollable_page.grid(row=0, column=0, sticky="nsew")
+        self.page = self.scrollable_page.content
+        self.page.configure(padding=(20, 14))
         self.page.grid_columnconfigure(0, weight=1)
-        self.page.grid_rowconfigure(3, weight=1)
+
+        heading = tb.Frame(self.page)
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        tb.Label(heading, text="Budget overview", font=("TkDefaultFont", 22, "bold")).pack(anchor="w")
+        tb.Label(heading, text="A clear view of your income, spending, and transactions.", bootstyle="secondary").pack(anchor="w", pady=(3, 0))
 
         controls = tb.Frame(self.page)
-        controls.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        controls.grid(row=1, column=0, sticky="ew", pady=(0, 12))
         tb.Label(controls, text="PERIOD").pack(side="left", padx=(0, 8))
         self.month_menu = tb.Combobox(controls, values=["All months"], state="readonly", width=16, bootstyle="primary")
         self.month_menu.pack(side="left")
@@ -73,7 +84,7 @@ class BudgetMentorApp:
         self.theme_menu.bind("<<ComboboxSelected>>", lambda _event: self._theme_changed(self.theme_menu.get()))
 
         self.kpi_frame = tb.Frame(self.page)
-        self.kpi_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self.kpi_frame.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         for column in range(4):
             self.kpi_frame.grid_columnconfigure(column, weight=1, uniform="kpi")
         self.kpi_values: dict[str, MetricCard] = {}
@@ -83,13 +94,13 @@ class BudgetMentorApp:
             self.kpi_values[key] = card
 
         charts = tb.Frame(self.page)
-        charts.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        charts.grid(row=3, column=0, sticky="ew", pady=(0, 12))
         charts.grid_columnconfigure(0, weight=1)
         self.charts = SpendingCharts(charts)
         self.charts.grid(row=0, column=0, sticky="ew")
 
         self.transaction_panel = tb.Labelframe(self.page, text="", padding=8)
-        self.transaction_panel.grid(row=3, column=0, sticky="nsew", pady=(0, 4))
+        self.transaction_panel.grid(row=4, column=0, sticky="ew", pady=(0, 12))
         self.transaction_panel.grid_columnconfigure(0, weight=1)
         filter_row = tb.Frame(self.transaction_panel)
         filter_row.pack(fill="x", padx=15, pady=(0, 9))
@@ -112,11 +123,38 @@ class BudgetMentorApp:
         self.transaction_table = TransactionTable(self.transaction_panel, self.assign_category)
         self.transaction_table.pack(fill="both", expand=True)
 
+        rhythm = tb.Frame(self.page)
+        rhythm.grid(row=5, column=0, sticky="ew", pady=(0, 12))
+        rhythm.grid_columnconfigure(0, weight=1)
+        self.spending_rhythm = SpendingRhythm(rhythm)
+        self.spending_rhythm.grid(row=0, column=0, sticky="ew")
+
         footer = tb.Frame(self.page)
-        footer.grid(row=4, column=0, sticky="ew")
+        footer.grid(row=6, column=0, sticky="ew")
         self.status_label = tb.Label(footer, text="")
         self.status_label.pack(side="left")
         tb.Label(footer, text="Data stays on this device").pack(side="right")
+
+    def _scroll_with_mousewheel(self, event: tk.Event) -> str | None:
+        widget = self.root.winfo_containing(event.x_root, event.y_root)
+        scrollable: ScrollableFrame | None = None
+        while widget is not None and widget is not self.root:
+            if widget is self.transaction_table.tree:
+                return None
+            if isinstance(widget, ScrollableFrame):
+                scrollable = widget
+                break
+            widget = widget.master
+        if scrollable is None:
+            scrollable = self.scrollable_page
+        if event.num == 4:
+            units = -1
+        elif event.num == 5:
+            units = 1
+        else:
+            units = -1 if event.delta > 0 else 1
+        scrollable.canvas.yview_scroll(units, "units")
+        return "break"
 
     def _month_transactions(self) -> list[Transaction]:
         if self.month == "All months":
@@ -176,7 +214,8 @@ class BudgetMentorApp:
                 totals[self._category(transaction.narration)] += float(transaction.debit)
                 daily[int(transaction.date[8:10])] += float(transaction.debit)
 
-        self.charts.update_data(totals, daily, self.month)
+        self.charts.update_data(totals)
+        self.spending_rhythm.update_data(daily, self.month)
 
     def assign_category(self, narration: str, category: str) -> None:
         self.mapper.assign(narration, category)
@@ -276,7 +315,9 @@ class BudgetMentorApp:
 
     def _theme_changed(self, value: str) -> None:
         self.style.theme_use(value)
+        self.scrollable_page.apply_theme()
         self.charts.apply_theme()
+        self.spending_rhythm.apply_theme()
         self.root.update_idletasks()
 
     def _filter_changed(self, value: str) -> None:
@@ -293,6 +334,9 @@ class BudgetMentorApp:
         return f"₹{amount:,.2f}"
 
     def close(self) -> None:
+        for sequence, binding_id in zip(("<MouseWheel>", "<Button-4>", "<Button-5>"), self._mousewheel_bindings):
+            if binding_id:
+                self.root.unbind(sequence, binding_id)
         self.repository.close()
         self.root.destroy()
 
@@ -302,8 +346,8 @@ def run() -> None:
 
     root = tb.Window(themename="darkly")
     root.title("Budget Mentor")
-    root.geometry("1280x700")
-    root.minsize(960, 700)
+    root.geometry("1280x900")
+    root.minsize(960, 680)
     locked_panel = tb.Frame(root, padding=24)
     locked_panel.pack(expand=True)
     tb.Label(locked_panel, text="Budget Mentor").pack(pady=(0, 8))

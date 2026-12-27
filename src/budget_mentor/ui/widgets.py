@@ -28,18 +28,140 @@ class ThemePalette(Protocol):
     border: str
 
 
+def _secondary_text_color(palette: ThemePalette) -> str:
+    background = palette.bg.removeprefix("#")
+    if len(background) == 6:
+        red, green, blue = (int(background[index : index + 2], 16) for index in (0, 2, 4))
+        if (red * 299 + green * 587 + blue * 114) / 1000 < 128:
+            return palette.fg
+    return palette.secondary
+
+
 class MetricCard(tb.Frame):
     def __init__(self, master: tb.Frame, title: str) -> None:
-        super().__init__(master, padding=(15, 11))
-        tb.Label(self, text=title).pack(anchor="w")
-        self.value_label = tb.Label(self, text="₹0.00")
-        self.value_label.pack(anchor="w", pady=(4, 0))
+        super().__init__(master, padding=(16, 14))
+        tb.Label(self, text=title, bootstyle="secondary").pack(anchor="w")
+        self.value_label = tb.Label(self, text="₹0.00", font=("TkDefaultFont", 16, "bold"))
+        self.value_label.pack(anchor="w", pady=(7, 0))
 
     def update_value(self, value: str) -> None:
         self.value_label.configure(text=value)
 
 
+class ScrollableFrame(tb.Frame):
+    def __init__(self, master: tk.Widget, height: int | None = None) -> None:
+        super().__init__(master)
+        self.canvas = tk.Canvas(self, height=height or 1, highlightthickness=0, borderwidth=0)
+        self.scrollbar = tb.Scrollbar(self, orient="vertical", command=self.canvas.yview, bootstyle="round")
+        self.content = tb.Frame(self.canvas)
+        self.window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set, background=cast(ThemePalette, tb.Style().colors).bg)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.content.bind("<Configure>", self._content_changed)
+        self.canvas.bind("<Configure>", self._canvas_resized)
+
+    def apply_theme(self) -> None:
+        self.canvas.configure(background=cast(ThemePalette, tb.Style().colors).bg)
+
+    def _content_changed(self, _event: tk.Event) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _canvas_resized(self, event: tk.Event) -> None:
+        self.canvas.itemconfigure(self.window, width=event.width)
+
+
 class SpendingCharts(tb.Frame):
+    def __init__(self, master: tb.Frame) -> None:
+        super().__init__(master)
+        self._totals: Mapping[str, float] = {}
+        self._apply_palette()
+        self.grid_columnconfigure(0, weight=1)
+        self.category_panel = tb.Labelframe(self, text="Expense split by category", padding=(12, 9))
+        self.category_panel.grid(row=0, column=0, sticky="ew")
+        self.category_panel.grid_columnconfigure(1, weight=1)
+        tb.Label(self.category_panel, text="See how spending is distributed across your categories.", bootstyle="secondary").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=5, pady=(0, 5)
+        )
+        self.category_figure = Figure(figsize=(2.8, 2.3), dpi=100, facecolor=self.background, layout="constrained")
+        self.category_axis = self.category_figure.subplots()
+        self.category_canvas = FigureCanvasTkAgg(self.category_figure, master=self.category_panel)
+        self.category_canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew", padx=(4, 14), pady=4)
+        self.category_list = ScrollableFrame(self.category_panel, height=205)
+        self.category_list.grid(row=1, column=1, sticky="nsew", pady=4)
+        self.category_panel.grid_rowconfigure(1, weight=1)
+
+    def update_data(self, totals: Mapping[str, float]) -> None:
+        self._totals = dict(totals)
+        self._draw_categories(totals)
+        self.category_canvas.draw_idle()
+
+    def apply_theme(self) -> None:
+        self._apply_palette()
+        self.category_figure.set_facecolor(self.background)
+        self.category_list.apply_theme()
+        self.update_data(self._totals)
+
+    def _apply_palette(self) -> None:
+        palette = cast(ThemePalette, tb.Style().colors)
+        self.background = palette.bg
+        self.foreground = palette.fg
+        self.muted = _secondary_text_color(palette)
+
+    def _draw_categories(self, totals: Mapping[str, float]) -> None:
+        self.category_axis.clear()
+        self.category_axis.set_facecolor(self.background)
+        for child in self.category_list.content.winfo_children():
+            child.destroy()
+
+        if totals:
+            categories = sorted(totals.items(), key=lambda entry: entry[1], reverse=True)
+            labels, values = zip(*categories)
+            self.category_axis.pie(
+                values,
+                labels=None,
+                colors=[CHART_COLORS[index % len(CHART_COLORS)] for index in range(len(values))],
+                startangle=90,
+                counterclock=False,
+                wedgeprops={"width": 0.34, "edgecolor": self.background, "linewidth": 2},
+            )
+            total = sum(values)
+            self.category_axis.text(0, 0.06, self._money(total), ha="center", va="center", fontsize=10, fontweight="bold", color=self.foreground)
+            self.category_axis.text(0, -0.15, "total spent", ha="center", va="center", fontsize=8, color=self.muted)
+            for index, (name, amount) in enumerate(categories):
+                percentage = amount / total * 100 if total else 0
+                row = tb.Frame(self.category_list.content, padding=(7, 4))
+                row.grid(row=index, column=0, sticky="ew")
+                row.grid_columnconfigure(0, weight=1)
+                details = tb.Frame(row)
+                details.grid(row=0, column=0, sticky="ew")
+                details.grid_columnconfigure(0, weight=1)
+                tb.Label(details, text=name, anchor="w").grid(row=0, column=0, sticky="ew")
+                tb.Label(details, text=f"{self._money(amount)}  ·  {percentage:.1f}%", bootstyle="secondary").grid(
+                    row=0, column=1, sticky="e", padx=(8, 0)
+                )
+                tb.Progressbar(
+                    row,
+                    maximum=100,
+                    value=percentage,
+                    bootstyle=("success" if index == 0 else "primary"),
+                ).grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        else:
+            self.category_axis.text(0.5, 0.5, "No expenses", ha="center", va="center", color=self.muted, transform=self.category_axis.transAxes)
+            tb.Label(self.category_list.content, text="No expenses for this period.", bootstyle="secondary").grid(
+                row=0, column=0, sticky="w", padx=10, pady=10
+            )
+        self.category_axis.set_aspect("equal")
+        self.category_axis.axis("off")
+
+    @staticmethod
+    def _money(amount: float) -> str:
+        return f"₹{Decimal(str(amount)):,.2f}"
+
+
+class SpendingRhythm(tb.Frame):
     def __init__(self, master: tb.Frame) -> None:
         super().__init__(master)
         self.day_count = 31
@@ -47,24 +169,22 @@ class SpendingCharts(tb.Frame):
         self.visible_days: int | None = None
         self.selected_month = "All months"
         self._updating_range = False
-        self._totals: Mapping[str, float] = {}
         self._daily: Mapping[int, float] = {}
         self._month = "All months"
         self._apply_palette()
-        for column in range(2):
-            self.grid_columnconfigure(column, weight=1, uniform="chart")
-        self.category_panel = self._create_panel("Where it went", "Expense split by category", 0)
-        self.daily_panel = self._create_panel("Spending rhythm", "Daily outflow for the selected period", 1)
-        self.category_figure = Figure(figsize=(5, 1.8), dpi=100, facecolor=self.background, layout="constrained")
-        self.category_axis = self.category_figure.subplots()
-        self.category_canvas = FigureCanvasTkAgg(self.category_figure, master=self.category_panel)
-        self.category_canvas.get_tk_widget().grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
-        self.daily_figure = Figure(figsize=(5, 1.8), dpi=100, facecolor=self.background, layout="constrained")
+        self.grid_columnconfigure(0, weight=1)
+        self.daily_panel = tb.Labelframe(self, text="Spending rhythm", padding=(12, 9))
+        self.daily_panel.grid(row=0, column=0, sticky="ew")
+        self.daily_panel.grid_columnconfigure(0, weight=1)
+        tb.Label(self.daily_panel, text="Daily outflow for the selected period.", bootstyle="secondary").grid(
+            row=0, column=0, sticky="w", padx=5, pady=(0, 3)
+        )
+        self.daily_figure = Figure(figsize=(8, 2.2), dpi=100, facecolor=self.background, layout="constrained")
         self.daily_axis = self.daily_figure.subplots()
         self.daily_canvas = FigureCanvasTkAgg(self.daily_figure, master=self.daily_panel)
-        self.daily_canvas.get_tk_widget().grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
+        self.daily_canvas.get_tk_widget().grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
         zoom_controls = tb.Frame(self.daily_panel)
-        zoom_controls.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 7))
+        zoom_controls.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 7))
         zoom_controls.grid_columnconfigure(2, weight=1)
         tb.Label(zoom_controls, text="Visible days").grid(row=0, column=0, padx=(0, 6))
         self.zoom_menu = tb.Combobox(
@@ -89,59 +209,23 @@ class SpendingCharts(tb.Frame):
         self.day_range_label = tb.Label(zoom_controls, text="Days 1-31", width=12, anchor="e")
         self.day_range_label.grid(row=0, column=3, padx=(8, 0))
 
-    def _create_panel(self, title: str, subtitle: str, column: int) -> tb.Labelframe:
-        panel = tb.Labelframe(self, text=title, padding=(10, 7))
-        panel.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 6, 6 if column == 0 else 0))
-        panel.grid_columnconfigure(0, weight=1)
-        tb.Label(panel, text=subtitle).grid(row=0, column=0, sticky="w", padx=5, pady=(0, 3))
-        return panel
-
-    def update_data(self, totals: Mapping[str, float], daily: Mapping[int, float], month: str) -> None:
-        self._totals = dict(totals)
+    def update_data(self, daily: Mapping[int, float], month: str) -> None:
         self._daily = dict(daily)
         self._month = month
-        self._draw_categories(totals)
         self._draw_daily(daily, month)
-        self.category_canvas.draw_idle()
         self.daily_canvas.draw_idle()
 
     def apply_theme(self) -> None:
         self._apply_palette()
-        self.category_figure.set_facecolor(self.background)
         self.daily_figure.set_facecolor(self.background)
-        self.update_data(self._totals, self._daily, self._month)
+        self.update_data(self._daily, self._month)
 
     def _apply_palette(self) -> None:
         palette = cast(ThemePalette, tb.Style().colors)
         self.background = palette.bg
         self.foreground = palette.fg
-        self.muted = palette.secondary
+        self.muted = _secondary_text_color(palette)
         self.border = palette.border
-
-    def _draw_categories(self, totals: Mapping[str, float]) -> None:
-        self.category_axis.clear()
-        self.category_axis.set_facecolor(self.background)
-        if totals:
-            labels, values = zip(*sorted(totals.items(), key=lambda entry: entry[1], reverse=True))
-            wedges, _ = self.category_axis.pie(
-                values,
-                labels=None,
-                colors=[CHART_COLORS[index % len(CHART_COLORS)] for index in range(len(values))],
-                startangle=90,
-                counterclock=False,
-                wedgeprops={"width": 0.34, "edgecolor": self.background, "linewidth": 2},
-            )
-            self.category_axis.text(0, 0.06, self._money(sum(values)), ha="center", va="center", fontsize=10, fontweight="bold", color=self.foreground)
-            self.category_axis.text(0, -0.15, "total spent", ha="center", va="center", fontsize=8, color=self.muted)
-            legend = [f"{name[:21]}  {amount / sum(values):.0%}" for name, amount in zip(labels[:7], values[:7])]
-            self.category_axis.legend(wedges[:len(legend)], legend, loc="center left", bbox_to_anchor=(1.03, 0.5), frameon=False, fontsize=8, handlelength=0.8, handletextpad=0.5)
-            if len(labels) > 7:
-                self.category_axis.text(1.03, 0.03, f"+ {len(labels) - 7} more", transform=self.category_axis.transAxes, ha="left", va="bottom", fontsize=8, color=self.muted)
-        else:
-            self.category_axis.text(0.5, 0.5, "No expenses", ha="center", va="center", color=self.muted, transform=self.category_axis.transAxes)
-        self.category_axis.set_title("BY CATEGORY", loc="left", fontsize=8, color=self.muted, pad=2)
-        self.category_axis.set_aspect("equal")
-        self.category_axis.axis("off")
 
     def _draw_daily(self, daily: Mapping[int, float], month: str) -> None:
         self.daily_axis.clear()
@@ -203,11 +287,6 @@ class SpendingCharts(tb.Frame):
             rotation=40 if show_full_dates else 0,
             ha="right" if show_full_dates else "center",
         )
-
-    @staticmethod
-    def _money(amount: float) -> str:
-        return f"₹{Decimal(str(amount)):,.2f}"
-
 
 class TransactionTable(tb.Frame):
     PAGE_SIZE = 50

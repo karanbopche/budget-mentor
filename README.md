@@ -15,7 +15,7 @@ uv run budget-mentor
 
 The database starts empty. Use **Load statement** to import a `.csv` or `.txt` bank statement with Date, Narration, Debit Amount, Credit Amount, and Closing Balance columns. Re-imports are deduplicated.
 
-Each transaction has a category selector. Choosing a category saves it for every transaction with the same party. **Add category** extends the category list. Choose a category in the filter and use **Delete category** to remove it; its transactions become Uncategorized, and the deletion persists. The period selector, search field, and category filter narrow the transaction list; the charts show category totals and daily spending. **Export period** writes the selected period with categories and transaction details to a spreadsheet-friendly CSV.
+Each transaction has a category selector. Choosing a category saves it for every transaction with the same party. **Add category** extends the category list. Choose a category in the filter and use **Delete category** to remove it; its transactions become Uncategorized, and the deletion persists. The vertically scrollable dashboard shows each expense category's amount and share, followed by the searchable, filterable transaction table and the daily spending rhythm. **Export period** writes the selected period with categories and transaction details to a spreadsheet-friendly CSV.
 
 ## Local data
 
