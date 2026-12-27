@@ -4,15 +4,15 @@ import csv
 import os
 import tkinter as tk
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 
 import ttkbootstrap as tb
 
 from ..core import BankStatementParser, CategoryMapper, CounterpartyExtractor, EncryptedDatabase, Transaction, TransactionRepository
-from ..core.category_mapper import normalize_narration
 from .widgets import MetricCard, ScrollableFrame, SpendingCharts, SpendingRhythm, TransactionTable
 
 
@@ -120,7 +120,13 @@ class BudgetMentorApp:
             bootstyle="danger-outline",
         )
         self.delete_category_button.pack(side="left", padx=(8, 0))
-        self.transaction_table = TransactionTable(self.transaction_panel, self.assign_category)
+        self.transaction_table = TransactionTable(
+            self.transaction_panel,
+            self.assign_category,
+            self.assign_transaction_category,
+            self.edit_transaction_split,
+            self.save_transaction_detail,
+        )
         self.transaction_table.pack(fill="both", expand=True)
 
         rhythm = tb.Frame(self.page)
@@ -161,8 +167,14 @@ class BudgetMentorApp:
             return self.all_transactions
         return [item for item in self.all_transactions if item.date[:7] == self.month]
 
-    def _category(self, narration: str) -> str:
-        return self.mapper.category_for(narration)
+    def _category(self, transaction: Transaction) -> str:
+        return self.mapper.category_for_transaction(transaction)
+
+    def _category_allocations(self, transaction: Transaction) -> list[tuple[str, Decimal]]:
+        allocations = self.mapper.allocations_for(transaction)
+        if allocations:
+            return allocations
+        return [(self._category(transaction), transaction.debit)]
 
     def refresh(self, reload_transactions: bool = False) -> None:
         if reload_transactions:
@@ -195,15 +207,21 @@ class BudgetMentorApp:
 
     def refresh_transactions(self) -> None:
         transactions = self._month_transactions()
-        entries: list[tuple[Transaction, str, str]] = []
+        entries: list[tuple[Transaction, str, str, str, str]] = []
         for transaction in transactions:
-            category = self._category(transaction.narration)
-            if self.category_filter != "All categories" and category != self.category_filter:
+            category = self._category(transaction)
+            allocations = self._category_allocations(transaction)
+            categories = {allocation[0] for allocation in allocations}
+            if self.category_filter != "All categories" and self.category_filter not in categories:
                 continue
             if self.search_text and self.search_text not in transaction.narration.casefold():
                 continue
             counterparty = self.counterparty_extractor.extract(transaction.narration)
-            entries.append((transaction, category, counterparty))
+            display_category = category
+            if self.mapper.allocations_for(transaction):
+                split_categories = dict.fromkeys(allocation[0] for allocation in allocations)
+                display_category = f"Split: {' + '.join(split_categories)}"
+            entries.append((transaction, display_category, counterparty, category, transaction.detail))
         self.transaction_table.render(entries, [*self.mapper.categories, "Uncategorized"], len(transactions))
 
     def refresh_charts(self) -> None:
@@ -211,17 +229,129 @@ class BudgetMentorApp:
         daily: dict[int, float] = defaultdict(float)
         for transaction in self._month_transactions():
             if transaction.debit > 0:
-                totals[self._category(transaction.narration)] += float(transaction.debit)
+                for category, amount in self._category_allocations(transaction):
+                    totals[category] += float(amount)
                 daily[int(transaction.date[8:10])] += float(transaction.debit)
 
         self.charts.update_data(totals)
         self.spending_rhythm.update_data(daily, self.month)
 
-    def assign_category(self, narration: str, category: str) -> None:
-        self.mapper.assign(narration, category)
-        self.transaction_table.update_category(narration, category)
-        self.status_label.configure(text=f"Saved {category} for every matching narration.")
+    def assign_category(self, transaction: Transaction, category: str) -> None:
+        self.mapper.assign(transaction.narration, category)
+        self.mapper.clear_transaction_override(transaction)
+        self.status_label.configure(text=f"Saved {category} as the party default.")
+        self.refresh_transactions()
         self.refresh_charts()
+
+    def assign_transaction_category(self, transaction: Transaction, category: str) -> None:
+        self.mapper.assign_transaction(transaction, category)
+        self.status_label.configure(text=f"Saved {category} for this transaction only.")
+        self.refresh()
+
+    def save_transaction_detail(self, transaction: Transaction, detail: str) -> None:
+        self.repository.update_detail(transaction, detail)
+        self.all_transactions = [
+            replace(item, detail=detail) if item.id == transaction.id else item
+            for item in self.all_transactions
+        ]
+        self.transaction_table.update_detail(transaction, detail)
+        self.status_label.configure(text="Saved transaction detail.")
+
+    def edit_transaction_split(self, transaction: Transaction) -> None:
+        allocations = self.mapper.allocations_for(transaction)
+        if not allocations:
+            allocations = [(self._category(transaction), transaction.amount)]
+
+        dialog = tb.Toplevel(title="Split transaction amount")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        content = tb.Frame(dialog, padding=16)
+        content.pack(fill="both", expand=True)
+        tb.Label(
+            content,
+            text=f"Allocate the full transaction amount of {self._money(transaction.amount)}.",
+        ).pack(anchor="w", pady=(0, 10))
+        portions = tb.Frame(content)
+        portions.pack(fill="x")
+        tb.Label(portions, text="CATEGORY", width=25, anchor="w").grid(row=0, column=0, padx=(0, 8))
+        tb.Label(portions, text="AMOUNT", width=16, anchor="w").grid(row=0, column=1, padx=(0, 8))
+        rows: list[tuple[tb.Frame, tb.Combobox, tb.Entry]] = []
+        category_options = [*self.mapper.categories, "Uncategorized"]
+
+        def add_portion(category: str = "Uncategorized", amount: str = "") -> None:
+            row = tb.Frame(portions)
+            row.grid_columnconfigure(0, weight=1)
+            row.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="ew", pady=2)
+            category_menu = tb.Combobox(
+                row,
+                values=category_options,
+                state="readonly",
+                width=25,
+                bootstyle="primary",
+            )
+            category_menu.set(category)
+            category_menu.pack(side="left", padx=(0, 8))
+            amount_entry = tb.Entry(row, width=16)
+            amount_entry.insert(0, amount)
+            amount_entry.pack(side="left", padx=(0, 8))
+
+            def remove_portion() -> None:
+                rows.remove((row, category_menu, amount_entry))
+                row.destroy()
+                for index, row_parts in enumerate(rows, start=1):
+                    remaining_row = row_parts[0]
+                    remaining_row.grid_configure(row=index)
+
+            tb.Button(
+                row,
+                text="Remove",
+                command=remove_portion,
+                bootstyle="danger-outline",
+            ).pack(side="left")
+            rows.append((row, category_menu, amount_entry))
+
+        for category, amount in allocations:
+            add_portion(category, str(amount))
+
+        tb.Button(
+            content,
+            text="Add portion",
+            command=add_portion,
+            bootstyle="secondary-outline",
+        ).pack(anchor="w", pady=(8, 12))
+
+        def close_and_refresh(status: str) -> None:
+            dialog.destroy()
+            self.status_label.configure(text=status)
+            self.refresh()
+
+        def save_split() -> None:
+            try:
+                portions_to_save = [
+                    (row_parts[1].get(), Decimal(row_parts[2].get().strip()))
+                    for row_parts in rows
+                ]
+                self.mapper.set_allocations(transaction, portions_to_save)
+            except (InvalidOperation, ValueError) as error:
+                messagebox.showerror("Could not save split", str(error), parent=dialog)
+                return
+            close_and_refresh("Saved transaction category portions.")
+
+        def clear_split() -> None:
+            self.mapper.clear_allocations(transaction)
+            close_and_refresh("Cleared the transaction split.")
+
+        actions = tb.Frame(content)
+        actions.pack(fill="x")
+        tb.Button(actions, text="Clear split", command=clear_split, bootstyle="danger-outline").pack(side="left")
+        tb.Button(actions, text="Save split", command=save_split, bootstyle="success").pack(side="right")
+        tb.Button(
+            actions,
+            text="Cancel",
+            command=dialog.destroy,
+            bootstyle="secondary-outline",
+        ).pack(side="right", padx=(0, 8))
 
     def add_category(self) -> None:
         category = simpledialog.askstring("Add category", "Category name:", parent=self.root)
@@ -289,25 +419,46 @@ class BudgetMentorApp:
         if not filename:
             return
         transactions = self._month_transactions()
+        exported_rows = 0
         try:
             with Path(filename).open("w", encoding="utf-8-sig", newline="") as destination:
                 writer = csv.writer(destination)
-                writer.writerow(("Date", "Narration", "Type", "Debit Amount", "Credit Amount", "Category", "Chq/Ref Number", "Closing Balance"))
+                writer.writerow(("Date", "Narration", "Type", "Debit Amount", "Credit Amount", "Category", "Detail", "Chq/Ref Number", "Closing Balance"))
                 for transaction in transactions:
-                    writer.writerow((
-                        transaction.date,
-                        transaction.narration,
-                        transaction.kind,
-                        transaction.debit,
-                        transaction.credit,
-                        self._category(transaction.narration),
-                        transaction.reference,
-                        transaction.balance,
-                    ))
+                    allocations = self.mapper.allocations_for(transaction)
+                    if allocations:
+                        for category, amount in allocations:
+                            writer.writerow((
+                                transaction.date,
+                                transaction.narration,
+                                transaction.kind,
+                                amount if transaction.debit > 0 else Decimal(0),
+                                amount if transaction.credit > 0 else Decimal(0),
+                                category,
+                                transaction.detail,
+                                transaction.reference,
+                                transaction.balance,
+                            ))
+                            exported_rows += 1
+                    else:
+                        writer.writerow((
+                            transaction.date,
+                            transaction.narration,
+                            transaction.kind,
+                            transaction.debit,
+                            transaction.credit,
+                            self._category(transaction),
+                            transaction.detail,
+                            transaction.reference,
+                            transaction.balance,
+                        ))
+                        exported_rows += 1
         except OSError as error:
             messagebox.showerror("Could not export data", str(error), parent=self.root)
             return
-        self.status_label.configure(text=f"Exported {len(transactions)} transactions to {Path(filename).name}.")
+        self.status_label.configure(
+            text=f"Exported {exported_rows} rows for {len(transactions)} transactions to {Path(filename).name}."
+        )
 
     def _month_changed(self, value: str) -> None:
         self.month = value

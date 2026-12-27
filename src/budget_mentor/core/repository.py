@@ -19,9 +19,17 @@ class TransactionRepository:
                 reference TEXT NOT NULL,
                 balance TEXT NOT NULL,
                 source TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
                 UNIQUE(date, narration, reference, debit, credit)
             )"""
         )
+        transaction_columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(transactions)")
+        }
+        if "detail" not in transaction_columns:
+            self.connection.execute(
+                "ALTER TABLE transactions ADD COLUMN detail TEXT NOT NULL DEFAULT ''"
+            )
         reference_index = self.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_transactions_reference'"
         ).fetchone()
@@ -67,20 +75,33 @@ class TransactionRepository:
 
     def transactions(self) -> list[Transaction]:
         rows = self.connection.execute(
-            "SELECT date, narration, debit, credit, reference, balance "
+            "SELECT id, date, narration, debit, credit, reference, balance, detail "
             "FROM transactions ORDER BY date DESC, id DESC"
         )
         return [
             Transaction(
-                date=row[0],
-                narration=row[1],
-                debit=Decimal(row[2]),
-                credit=Decimal(row[3]),
-                reference=row[4],
-                balance=Decimal(row[5]),
+                id=int(row[0]),
+                date=row[1],
+                narration=row[2],
+                debit=Decimal(row[3]),
+                credit=Decimal(row[4]),
+                reference=row[5],
+                balance=Decimal(row[6]),
+                detail=row[7],
             )
             for row in rows
         ]
+
+    def update_detail(self, transaction: Transaction, detail: str) -> None:
+        if transaction.id is None:
+            raise ValueError("This transaction has not been saved.")
+        cursor = self.connection.execute(
+            "UPDATE transactions SET detail = ? WHERE id = ?",
+            (detail, transaction.id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("The transaction could not be found.")
+        self.connection.commit()
 
     def close(self) -> None:
         self.connection.close()

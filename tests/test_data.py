@@ -13,6 +13,7 @@ from budget_mentor.core import (
     DatabasePasswordError,
     EncryptedDatabase,
     LegacyDatabaseMigrator,
+    Transaction,
     TransactionRepository,
 )
 from budget_mentor.core.category_mapper import normalize_narration
@@ -51,6 +52,19 @@ class StatementTests(unittest.TestCase):
             self.assertEqual(repository.import_transactions(transactions, "statement.csv"), 110)
             self.assertEqual(repository.import_transactions(transactions, "another-statement.csv"), 0)
             self.assertEqual(len(repository.transactions()), 110)
+
+    def test_transaction_detail_persists(self) -> None:
+        transaction = BankStatementParser().parse(PROJECT_ROOT / "resources" / "template_input.txt")[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "transactions.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions([transaction], "statement.csv")
+            saved_transaction = repository.transactions()[0]
+            detail = "Lunch with team - project review #1"
+
+            repository.update_detail(saved_transaction, detail)
+
+            self.assertEqual(repository.transactions()[0].detail, detail)
 
     def test_reference_prevents_duplicate_with_changed_narration(self) -> None:
         transaction = BankStatementParser().parse(PROJECT_ROOT / "resources" / "template_input.txt")[0]
@@ -127,6 +141,132 @@ class StatementTests(unittest.TestCase):
             self.assertEqual(
                 mapper.mappings,
                 {"party:jubilant foodworks l": "Food & Dining"},
+            )
+
+    def test_assigning_uncategorized_removes_party_category(self) -> None:
+        first = "UPI-SAMPLE MERCHANT-REF100"
+        second = "UPI-SAMPLE MERCHANT-REF200"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            mapper = CategoryMapper(repository.connection)
+            mapper.assign(first, "Shopping")
+
+            mapper.assign(first, "Uncategorized")
+
+            self.assertEqual(mapper.category_for(second), "Uncategorized")
+            self.assertNotIn("Uncategorized", mapper.categories)
+
+    def test_selected_transaction_category_overrides_its_party_category(self) -> None:
+        first = "UPI-SAMPLE MERCHANT-REF100"
+        second = "UPI-SAMPLE MERCHANT-REF200"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions(
+                [
+                    Transaction("2026-12-01", first, Decimal("10"), Decimal(0), "100", Decimal("90")),
+                    Transaction("2026-12-02", second, Decimal("20"), Decimal(0), "200", Decimal("70")),
+                ],
+                "statement.csv",
+            )
+            transactions = {item.narration: item for item in repository.transactions()}
+            mapper = CategoryMapper(repository.connection)
+            mapper.assign(first, "Food & Dining")
+            mapper.assign_transaction(transactions[second], "Shopping")
+
+            self.assertEqual(mapper.category_for_transaction(transactions[first]), "Food & Dining")
+            self.assertEqual(mapper.category_for_transaction(transactions[second]), "Shopping")
+
+            reloaded_mapper = CategoryMapper(repository.connection)
+            self.assertEqual(reloaded_mapper.category_for_transaction(transactions[second]), "Shopping")
+
+    def test_party_assignment_removes_selected_transaction_override(self) -> None:
+        first = "UPI-SAMPLE MERCHANT-REF100"
+        second = "UPI-SAMPLE MERCHANT-REF200"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions(
+                [
+                    Transaction("2026-12-01", first, Decimal("10"), Decimal(0), "100", Decimal("90")),
+                    Transaction("2026-12-02", second, Decimal("20"), Decimal(0), "200", Decimal("70")),
+                ],
+                "statement.csv",
+            )
+            transactions = {item.narration: item for item in repository.transactions()}
+            mapper = CategoryMapper(repository.connection)
+            mapper.assign(first, "Food & Dining")
+            mapper.assign_transaction(transactions[second], "Shopping")
+
+            mapper.assign(second, "Groceries")
+            mapper.clear_transaction_override(transactions[second])
+
+            self.assertEqual(mapper.category_for_transaction(transactions[first]), "Groceries")
+            self.assertEqual(mapper.category_for_transaction(transactions[second]), "Groceries")
+
+    def test_transaction_allocations_round_trip_and_require_full_amount(self) -> None:
+        narration = "NWD-416021XXXXXX2278-RH238301-BANGALORE"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions(
+                [Transaction("2026-12-01", narration, Decimal("1000.00"), Decimal(0), "cash-1", Decimal("0"))],
+                "statement.csv",
+            )
+            transaction = repository.transactions()[0]
+            mapper = CategoryMapper(repository.connection)
+            portions = [("Food & Dining", Decimal("250.00")), ("Uncategorized", Decimal("750.00"))]
+
+            mapper.set_allocations(transaction, portions)
+
+            self.assertEqual(mapper.allocations_for(transaction), portions)
+            with self.assertRaisesRegex(ValueError, "full transaction amount"):
+                mapper.set_allocations(transaction, [("Food & Dining", Decimal("250.00"))])
+            self.assertEqual(mapper.allocations_for(transaction), portions)
+            self.assertEqual(
+                CategoryMapper(repository.connection).allocations_for(transaction),
+                portions,
+            )
+
+    def test_credit_transaction_can_be_split_by_full_credit_amount(self) -> None:
+        narration = "SALARY-ACME CORP"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions(
+                [Transaction("2026-12-01", narration, Decimal(0), Decimal("2000.00"), "income-1", Decimal("2000.00"))],
+                "statement.csv",
+            )
+            transaction = repository.transactions()[0]
+            mapper = CategoryMapper(repository.connection)
+            portions = [("Income", Decimal("1500.00")), ("Other", Decimal("500.00"))]
+
+            mapper.set_allocations(transaction, portions)
+
+            self.assertEqual(mapper.allocations_for(transaction), portions)
+
+    def test_deleting_category_keeps_cash_portion_as_uncategorized(self) -> None:
+        narration = "NWD-416021XXXXXX2278-RH238301-BANGALORE"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.create_repository(Path(temporary) / "budget.sqlite3")
+            self.addCleanup(repository.close)
+            repository.import_transactions(
+                [Transaction("2026-12-01", narration, Decimal("1000.00"), Decimal(0), "cash-2", Decimal("0"))],
+                "statement.csv",
+            )
+            transaction = repository.transactions()[0]
+            mapper = CategoryMapper(repository.connection)
+            mapper.add_category("Temporary")
+            mapper.set_allocations(
+                transaction,
+                [("Temporary", Decimal("400.00")), ("Groceries", Decimal("600.00"))],
+            )
+
+            self.assertTrue(mapper.delete_category("Temporary"))
+            self.assertEqual(
+                mapper.allocations_for(transaction),
+                [("Uncategorized", Decimal("400.00")), ("Groceries", Decimal("600.00"))],
             )
 
     def test_deleting_category_reassigns_its_parties_to_uncategorized(self) -> None:

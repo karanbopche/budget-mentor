@@ -10,6 +10,8 @@ class Transaction:
     credit: Decimal
     reference: str
     balance: Decimal
+    id: int | None = None
+    detail: str = ""
 
     @property
     def amount(self) -> Decimal:

@@ -4,14 +4,12 @@ import calendar
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 import tkinter as tk
-from tkinter import ttk
 from typing import Literal, Protocol, cast
 
 import ttkbootstrap as tb
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from ..core.category_mapper import normalize_narration
 from ..core.counterparty import CounterpartyExtractor
 from ..core.models import Transaction
 
@@ -91,6 +89,8 @@ class SpendingCharts(tb.Frame):
         self.category_canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew", padx=(4, 14), pady=4)
         self.category_list = ScrollableFrame(self.category_panel, height=205)
         self.category_list.grid(row=1, column=1, sticky="nsew", pady=4)
+        self._category_columns = 1
+        self.category_list.canvas.bind("<Configure>", self._category_list_resized, add="+")
         self.category_panel.grid_rowconfigure(1, weight=1)
 
     def update_data(self, totals: Mapping[str, float]) -> None:
@@ -110,11 +110,20 @@ class SpendingCharts(tb.Frame):
         self.foreground = palette.fg
         self.muted = _secondary_text_color(palette)
 
+    def _category_list_resized(self, event: tk.Event) -> None:
+        columns = max(1, (event.width - 12) // 300)
+        if columns != self._category_columns:
+            self._category_columns = columns
+            self._draw_categories(self._totals)
+            self.category_canvas.draw_idle()
+
     def _draw_categories(self, totals: Mapping[str, float]) -> None:
         self.category_axis.clear()
         self.category_axis.set_facecolor(self.background)
         for child in self.category_list.content.winfo_children():
             child.destroy()
+        for column in range(self.category_list.content.grid_size()[0]):
+            self.category_list.content.grid_columnconfigure(column, weight=0, uniform="")
 
         if totals:
             categories = sorted(totals.items(), key=lambda entry: entry[1], reverse=True)
@@ -130,10 +139,13 @@ class SpendingCharts(tb.Frame):
             total = sum(values)
             self.category_axis.text(0, 0.06, self._money(total), ha="center", va="center", fontsize=10, fontweight="bold", color=self.foreground)
             self.category_axis.text(0, -0.15, "total spent", ha="center", va="center", fontsize=8, color=self.muted)
+            columns = min(self._category_columns, len(categories))
+            for column in range(columns):
+                self.category_list.content.grid_columnconfigure(column, weight=1, uniform="category")
             for index, (name, amount) in enumerate(categories):
                 percentage = amount / total * 100 if total else 0
                 row = tb.Frame(self.category_list.content, padding=(7, 4))
-                row.grid(row=index, column=0, sticky="ew")
+                row.grid(row=index // columns, column=index % columns, sticky="ew")
                 row.grid_columnconfigure(0, weight=1)
                 details = tb.Frame(row)
                 details.grid(row=0, column=0, sticky="ew")
@@ -289,18 +301,28 @@ class SpendingRhythm(tb.Frame):
         )
 
 class TransactionTable(tb.Frame):
-    PAGE_SIZE = 50
+    PAGE_SIZE = 100
 
-    def __init__(self, master: tk.Widget, on_category: Callable[[str, str], None]) -> None:
+    def __init__(
+        self,
+        master: tk.Widget,
+        on_category: Callable[[Transaction, str], None],
+        on_transaction_category: Callable[[Transaction, str], None],
+        on_split: Callable[[Transaction], None],
+        on_detail: Callable[[Transaction, str], None],
+    ) -> None:
         super().__init__(master)
         self.on_category = on_category
+        self.on_transaction_category = on_transaction_category
+        self.on_split = on_split
+        self.on_detail = on_detail
         self.counterparty_extractor = CounterpartyExtractor()
-        self.entries: list[tuple[Transaction, str, str]] = []
+        self.entries: list[tuple[Transaction, str, str, str, str]] = []
         self.categories: list[str] = []
         self.period_count = 0
         self.page = 0
         self.selected_transaction: Transaction | None = None
-        self.visible_rows: dict[str, tuple[Transaction, str, str]] = {}
+        self.visible_rows: dict[str, tuple[Transaction, str, str, str, str]] = {}
 
         title_row = tb.Frame(self)
         title_row.pack(fill="x", padx=12, pady=(9, 6))
@@ -312,8 +334,8 @@ class TransactionTable(tb.Frame):
         table_frame.pack(fill="both", expand=True, padx=1, pady=(0, 1))
         table_frame.grid_columnconfigure(0, weight=1)
         table_frame.grid_rowconfigure(0, weight=1)
-        columns = ("date", "counterparty", "narration", "kind", "amount", "balance", "category")
-        self.tree = tb.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=6, bootstyle="primary")
+        columns = ("date", "counterparty", "narration", "kind", "amount", "balance", "category", "detail")
+        self.tree = tb.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=15, bootstyle="primary")
         column_specs: tuple[tuple[str, str, int, Literal["w", "center", "e"]], ...] = (
             ("date", "DATE", 95, "w"),
             ("counterparty", "PARTY", 190, "w"),
@@ -322,6 +344,7 @@ class TransactionTable(tb.Frame):
             ("amount", "AMOUNT", 115, "e"),
             ("balance", "BALANCE", 120, "e"),
             ("category", "CATEGORY", 160, "w"),
+            ("detail", "DETAIL", 220, "w"),
         )
         for key, title, width, anchor in column_specs:
             self.tree.heading(key, text=title)
@@ -329,25 +352,67 @@ class TransactionTable(tb.Frame):
         self.tree.grid(row=0, column=0, sticky="nsew")
         scrollbar = tb.Scrollbar(table_frame, orient="vertical", command=self.tree.yview, bootstyle="round")
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        horizontal_scrollbar = tb.Scrollbar(
+            table_frame,
+            orient="horizontal",
+            command=self.tree.xview,
+            bootstyle="round",
+        )
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        self.tree.configure(
+            yscrollcommand=scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
         self.tree.bind("<<TreeviewSelect>>", self._on_selection)
 
         category_row = tb.Frame(self)
         category_row.pack(fill="x", padx=12, pady=(8, 4))
-        tb.Label(category_row, text="Selected narration:").pack(side="left", padx=(0, 6))
+        tb.Label(category_row, text="Selected transaction:").pack(side="left", padx=(0, 6))
         self.selected_label = tb.Label(category_row, text="Select a transaction", anchor="w")
         self.selected_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.category_menu = tb.Combobox(category_row, values=[], width=22, state="readonly", bootstyle="primary")
         self.category_menu.pack(side="right", padx=(8, 6))
-        self.apply_category_button = tb.Button(
+        self.apply_party_category_button = tb.Button(
             category_row,
-            text="Apply category",
-            width=16,
+            text="Apply to party",
+            width=14,
             command=self._apply_category,
             state="disabled",
             bootstyle="success",
         )
-        self.apply_category_button.pack(side="right")
+        self.apply_party_category_button.pack(side="right")
+        self.apply_transaction_category_button = tb.Button(
+            category_row,
+            text="Only this transaction",
+            width=19,
+            command=self._apply_transaction_category,
+            state="disabled",
+            bootstyle="primary",
+        )
+        self.apply_transaction_category_button.pack(side="right", padx=(0, 6))
+        self.split_cash_button = tb.Button(
+            category_row,
+            text="Split amount",
+            width=12,
+            command=self._edit_split,
+            state="disabled",
+            bootstyle="secondary-outline",
+        )
+        self.split_cash_button.pack(side="right", padx=(0, 6))
+
+        detail_row = tb.Frame(self)
+        detail_row.pack(fill="x", padx=12, pady=(4, 4))
+        tb.Label(detail_row, text="Expense detail:").pack(side="left", padx=(0, 6))
+        self.detail_entry = tb.Entry(detail_row, bootstyle="primary")
+        self.detail_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.save_detail_button = tb.Button(
+            detail_row,
+            text="Save detail",
+            command=self._save_detail,
+            state="disabled",
+            bootstyle="secondary",
+        )
+        self.save_detail_button.pack(side="right")
 
         page_row = tb.Frame(self)
         page_row.pack(fill="x", padx=12, pady=(2, 10))
@@ -358,7 +423,12 @@ class TransactionTable(tb.Frame):
         self.previous_button = tb.Button(page_row, text="Previous", width=10, command=self.previous_page, bootstyle="secondary")
         self.previous_button.pack(side="right", padx=(0, 6))
 
-    def render(self, entries: Sequence[tuple[Transaction, str, str]], categories: Sequence[str], period_count: int) -> None:
+    def render(
+        self,
+        entries: Sequence[tuple[Transaction, str, str, str, str]],
+        categories: Sequence[str],
+        period_count: int,
+    ) -> None:
         self.entries = list(entries)
         self.categories = list(categories)
         self.period_count = period_count
@@ -366,30 +436,6 @@ class TransactionTable(tb.Frame):
         self.page = min(self.page, last_page)
         self.category_menu.configure(values=self.categories)
         self._render_page()
-
-    def update_category(self, narration: str, category: str) -> None:
-        normalized = normalize_narration(narration)
-        party = self.counterparty_extractor.extract(narration)
-        normalized_party = normalize_narration(party)
-
-        def matches(transaction: Transaction, counterparty: str) -> bool:
-            if party != CounterpartyExtractor.NOT_AVAILABLE:
-                return normalize_narration(counterparty) == normalized_party
-            return normalize_narration(transaction.narration) == normalized
-
-        self.entries = [
-            (transaction, category if matches(transaction, counterparty) else current_category, counterparty)
-            for transaction, current_category, counterparty in self.entries
-        ]
-        for item_id, (transaction, current_category, counterparty) in tuple(self.visible_rows.items()):
-            if matches(transaction, counterparty):
-                self.tree.set(item_id, "category", category)
-                self.visible_rows[item_id] = (transaction, category, counterparty)
-        if self.selected_transaction and matches(
-            self.selected_transaction,
-            self.counterparty_extractor.extract(self.selected_transaction.narration),
-        ):
-            self.category_menu.set(category)
 
     def previous_page(self) -> None:
         if self.page > 0:
@@ -407,20 +453,33 @@ class TransactionTable(tb.Frame):
         self.selected_transaction = None
         self.selected_label.configure(text="Select a transaction")
         self.category_menu.set("")
-        self.apply_category_button.configure(state="disabled")
+        self.detail_entry.delete(0, "end")
+        self.apply_party_category_button.configure(state="disabled")
+        self.apply_transaction_category_button.configure(state="disabled")
+        self.split_cash_button.configure(state="disabled")
+        self.save_detail_button.configure(state="disabled")
         start = self.page * self.PAGE_SIZE
         end = min(start + self.PAGE_SIZE, len(self.entries))
         for index in range(start, end):
-            transaction, category, counterparty = self.entries[index]
+            transaction, category, counterparty, selected_category, detail = self.entries[index]
             item_id = str(index)
             date_label = f"{transaction.date[8:10]} {calendar.month_abbr[int(transaction.date[5:7])] }"
             self.tree.insert(
                 "",
                 "end",
                 iid=item_id,
-                values=(date_label, counterparty, transaction.narration, transaction.kind, self._money(transaction.amount), self._money(transaction.balance), category),
+                values=(
+                    date_label,
+                    counterparty,
+                    transaction.narration,
+                    transaction.kind,
+                    self._money(transaction.amount),
+                    self._money(transaction.balance),
+                    category,
+                    detail,
+                ),
             )
-            self.visible_rows[item_id] = (transaction, category, counterparty)
+            self.visible_rows[item_id] = (transaction, category, counterparty, selected_category, detail)
         page_count = max(1, (len(self.entries) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         self.count_label.configure(text=f"{len(self.entries)} shown · {self.period_count} in period")
         self.page_label.configure(text=f"Page {self.page + 1} of {page_count} · rows {start + 1 if self.entries else 0}-{end}")
@@ -431,19 +490,53 @@ class TransactionTable(tb.Frame):
         selection = self.tree.selection()
         if not selection:
             return
-        transaction, category, _counterparty = self.visible_rows[selection[0]]
+        selected_row = self.visible_rows[selection[0]]
+        transaction = selected_row[0]
+        selected_category = selected_row[3]
+        detail = selected_row[4]
         self.selected_transaction = transaction
         narration = transaction.narration
         self.selected_label.configure(text=narration if len(narration) <= 68 else narration[:65] + "…")
-        self.category_menu.set(category)
-        self.apply_category_button.configure(state="normal")
+        self.category_menu.set(selected_category)
+        self.detail_entry.delete(0, "end")
+        self.detail_entry.insert(0, detail)
+        self.apply_party_category_button.configure(state="normal")
+        self.apply_transaction_category_button.configure(state="normal")
+        self.split_cash_button.configure(state="normal" if transaction.amount > 0 else "disabled")
+        self.save_detail_button.configure(state="normal")
 
     def _apply_category(self) -> None:
         if self.selected_transaction is None:
             return
         category = self.category_menu.get().strip()
         if category:
-            self.on_category(self.selected_transaction.narration, category)
+            self.on_category(self.selected_transaction, category)
+
+    def _apply_transaction_category(self) -> None:
+        if self.selected_transaction is None:
+            return
+        category = self.category_menu.get().strip()
+        if category:
+            self.on_transaction_category(self.selected_transaction, category)
+
+    def _edit_split(self) -> None:
+        if self.selected_transaction is not None:
+            self.on_split(self.selected_transaction)
+
+    def _save_detail(self) -> None:
+        if self.selected_transaction is not None:
+            self.on_detail(self.selected_transaction, self.detail_entry.get())
+
+    def update_detail(self, transaction: Transaction, detail: str) -> None:
+        self.entries = [
+            (item, category, counterparty, selected_category, detail if item.id == transaction.id else current_detail)
+            for item, category, counterparty, selected_category, current_detail in self.entries
+        ]
+        for item_id, row in tuple(self.visible_rows.items()):
+            if row[0].id == transaction.id:
+                updated_row = (*row[:4], detail)
+                self.visible_rows[item_id] = updated_row
+                self.tree.set(item_id, "detail", detail)
 
     @staticmethod
     def _money(amount: Decimal) -> str:
